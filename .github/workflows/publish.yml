@@ -122,11 +122,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/download-artifact@v8
+      # download by exact name so bare version tags (e.g. v1.65.1) do not glob-match distro variants
+      - name: Download amd64 digest
+        uses: actions/download-artifact@v8
         with:
-          pattern: digest-${{ matrix.tag }}-*
+          name: digest-${{ matrix.tag }}-amd64
           path: digests
-          merge-multiple: true
+      - name: Download arm64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digest-${{ matrix.tag }}-arm64
+          path: digests
       - name: Publish upstream-compatible multi-architecture tags
         env:
           IMAGE: ${{ needs.discover.outputs.image }}
