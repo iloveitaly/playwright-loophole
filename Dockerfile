@@ -28,16 +28,20 @@ RUN case "$TARGETARCH" in \
     && echo "$checksum  /usr/local/bin/localias" | sha256sum --check \
     && chmod 755 /usr/local/bin/localias
 
-RUN version=1.12.0 \
-    && case "$TARGETARCH" in \
-      amd64) checksum=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6 ;; \
-      arm64) checksum=2ec6152cd2c74fe0146d4d79e4e7aa174521368c56e433d55e023a92ea404ec3 ;; \
+RUN case "$TARGETARCH" in \
+      amd64|arm64) ;; \
       *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
-    && curl -fsSL "https://github.com/jpillora/chisel/releases/download/v${version}/chisel_${version}_linux_${TARGETARCH}.gz" -o /tmp/chisel.gz \
-    && echo "$checksum  /tmp/chisel.gz" | sha256sum --check \
-    && gunzip -c /tmp/chisel.gz > /usr/local/bin/chisel \
-    && rm -f /tmp/chisel.gz \
+    && tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/jpillora/chisel/releases/latest) \
+    && tag="${tag##*/}" \
+    && version="${tag#v}" \
+    && archive="chisel_${version}_linux_${TARGETARCH}.gz" \
+    && curl -fsSL "https://github.com/jpillora/chisel/releases/download/${tag}/${archive}" -o "/tmp/${archive}" \
+    && curl -fsSL "https://github.com/jpillora/chisel/releases/download/${tag}/chisel_${version}_checksums.txt" -o /tmp/chisel.checksums \
+    && grep -E "^[0-9a-f]{64}  ${archive}\$" /tmp/chisel.checksums > /tmp/chisel.sha256 \
+    && (cd /tmp && sha256sum --check chisel.sha256) \
+    && gunzip -c "/tmp/${archive}" > /usr/local/bin/chisel \
+    && rm -f "/tmp/${archive}" /tmp/chisel.checksums /tmp/chisel.sha256 \
     && chmod 755 /usr/local/bin/chisel
 
 # upstream image contains browser binaries, but no npm driver
