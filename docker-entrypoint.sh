@@ -4,25 +4,14 @@ log() { echo "[playwright-loophole] $*"; }
 fail() { echo "[playwright-loophole] ERROR: $*" >&2; exit 1; }
 
 # Import trust even when forwarding is disabled or the host shares our namespace.
-if [ -n "${LOOPHOLE_CA_CERT_B64:-}" ]; then
-    CA_CERT=$(mktemp)
-    trap 'rm -f "$CA_CERT"' EXIT
-    printf '%s' "$LOOPHOLE_CA_CERT_B64" | base64 -d > "$CA_CERT" \
-        || fail "LOOPHOLE_CA_CERT_B64 is not valid base64"
-else
-    CA_CERT=${LOOPHOLE_CA_CERT:-/usr/local/share/ca-certificates/localias.crt}
-    if [ -n "${LOOPHOLE_CA_CERT:-}" ] && [ ! -f "$CA_CERT" ]; then
-        fail "LOOPHOLE_CA_CERT does not exist: $CA_CERT"
-    fi
+CA_CERT=${LOOPHOLE_CA_CERT:-/usr/local/share/ca-certificates/localias.crt}
+if [ -n "${LOOPHOLE_CA_CERT:-}" ] && [ ! -f "$CA_CERT" ]; then
+    fail "LOOPHOLE_CA_CERT does not exist: $CA_CERT"
 fi
 EXTERNAL_CA=0
 if [ -f "$CA_CERT" ]; then
     /usr/local/bin/loophole-trust-ca "$CA_CERT"
     EXTERNAL_CA=1
-fi
-if [ -n "${LOOPHOLE_CA_CERT_B64:-}" ]; then
-    rm -f "$CA_CERT"
-    trap - EXIT
 fi
 
 [ "$#" -gt 0 ] || fail 'No command supplied.'

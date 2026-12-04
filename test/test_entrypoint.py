@@ -1,4 +1,3 @@
-import base64
 import os
 import socket
 import subprocess
@@ -38,7 +37,6 @@ def run_entrypoint(
         "HOME": str(tmp_path),
         "LOOPHOLE_ENABLED": ENABLED_LOOPHOLE,
         "LOOPHOLE_CA_CERT": "",
-        "LOOPHOLE_CA_CERT_B64": "",
         "LOOPHOLE_TARGET_IP": DEFAULT_TARGET_IP,
         "LOOPHOLE_HTTP_PORT": DEFAULT_HTTP_PORT,
         "LOOPHOLE_HTTPS_PORT": DEFAULT_HTTPS_PORT,
@@ -107,41 +105,6 @@ def test_ca_is_imported_even_when_relay_disabled(tmp_path: Path) -> None:
     trust = read_ca_certutil_entry(tmp_path)
 
     assert trust.returncode == SUCCESS_EXIT_CODE, trust.stderr
-
-
-def test_base64_ca_is_imported_even_when_relay_disabled(tmp_path: Path) -> None:
-    cert = Path(os.environ["LOOPHOLE_CA_CERT"]).read_bytes()
-
-    result = run_entrypoint(
-        tmp_path,
-        {
-            "LOOPHOLE_ENABLED": DISABLED_LOOPHOLE,
-            "LOOPHOLE_CA_CERT_B64": base64.b64encode(cert).decode("ascii"),
-            "TMPDIR": str(tmp_path),
-        },
-    )
-
-    assert result.returncode == PASSTHROUGH_EXIT_CODE, result.stderr
-
-    trust = read_ca_certutil_entry(tmp_path)
-
-    assert trust.returncode == SUCCESS_EXIT_CODE, trust.stderr
-    assert not list(tmp_path.glob("tmp.*"))
-
-
-def test_invalid_base64_ca_stops_before_command(tmp_path: Path) -> None:
-    result = run_entrypoint(
-        tmp_path,
-        {
-            "LOOPHOLE_ENABLED": DISABLED_LOOPHOLE,
-            "LOOPHOLE_CA_CERT_B64": "not-base64",
-            "TMPDIR": str(tmp_path),
-        },
-    )
-
-    assert result.returncode not in (SUCCESS_EXIT_CODE, PASSTHROUGH_EXIT_CODE)
-    assert "LOOPHOLE_CA_CERT_B64" in result.stderr
-    assert not list(tmp_path.glob("tmp.*"))
 
 
 def test_bad_ca_stops_before_command(tmp_path: Path) -> None:

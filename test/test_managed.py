@@ -1,4 +1,3 @@
-import base64
 import http.client
 import os
 import pwd
@@ -25,7 +24,6 @@ def environment(tmp_path, **overrides):
         "XDG_STATE_HOME": str(tmp_path / "state"),
         "LOOPHOLE_ENABLED": "1",
         "LOOPHOLE_CA_CERT": "",
-        "LOOPHOLE_CA_CERT_B64": "",
         "LOOPHOLE_MAP": "",
         "LOOPHOLE_MAP_FILE": "",
         "LOOPHOLE_CHISEL_PORT": "3001",
@@ -207,18 +205,14 @@ def test_external_ca_overrides_map(tmp_path):
     result = entrypoint(tmp_path, LOOPHOLE_MAP='"unavailable:8000": external.loophole.test')
     assert result.returncode == PASSTHROUGH_STATUS, result.stdout + result.stderr
     ca = next((tmp_path / "state").rglob("root.crt"))
-    for overrides in [
-        {"LOOPHOLE_CA_CERT": str(ca)},
-        {
-            "LOOPHOLE_CA_CERT_B64": base64.b64encode(ca.read_bytes()).decode(),
-            "LOOPHOLE_CA_CERT": "/absent",
-        },
-    ]:
-        result = entrypoint(
-            tmp_path, LOOPHOLE_MAP="invalid", LOOPHOLE_TARGET_IP="127.0.0.1", **overrides
-        )
-        assert result.returncode == PASSTHROUGH_STATUS, result.stderr
-        assert "ignoring LOOPHOLE_MAP" in result.stdout
+    result = entrypoint(
+        tmp_path,
+        LOOPHOLE_MAP="invalid",
+        LOOPHOLE_TARGET_IP="127.0.0.1",
+        LOOPHOLE_CA_CERT=str(ca),
+    )
+    assert result.returncode == PASSTHROUGH_STATUS, result.stderr
+    assert "ignoring LOOPHOLE_MAP" in result.stdout
     default_ca = Path("/usr/local/share/ca-certificates/localias.crt")
     assert not default_ca.exists()
     try:

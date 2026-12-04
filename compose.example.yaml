@@ -8,8 +8,6 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # user: pwuser
-    # environment:
-    #   LOOPHOLE_CA_CERT_B64: ${LOCALIAS_CA_B64:-}
     # volumes:
     #   - ${LOCALIAS_CA_PATH}:/usr/local/share/ca-certificates/localias.crt:ro
     # Alternative: generate aliases and certificates in this container as root.
