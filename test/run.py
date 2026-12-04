@@ -7,6 +7,7 @@ import signal
 import ssl
 import subprocess
 import threading
+import time
 import tomllib
 import uuid
 from collections.abc import Generator
@@ -29,6 +30,10 @@ CONTAINER_ARTIFACTS = "/tmp/loophole-artifacts"
 
 HOSTNAME = "service.loophole.test"
 TLS_HOSTNAME = "fixture.localhost"
+CHISEL_HOSTNAME = "host-tunnel.loophole.test"
+CHISEL_PORT = 3001
+CHISEL_READY_TIMEOUT_SECONDS = 45
+POLL_INTERVAL_SECONDS = 0.1
 ROOT_CA_COMMON_NAME = "Loophole test root"
 LOOPBACK_IP = "127.0.0.1"
 
@@ -227,6 +232,31 @@ class Service(BaseHTTPRequestHandler):
             self.server.successful_requests += 1
 
 
+class LoopbackTunnelService(BaseHTTPRequestHandler):
+    "127.0.0.1-only host HTTP server reached via chisel reverse tunnel"
+
+    def __init__(self, *args, expected_text: str, **kwargs):
+        self.expected_text = expected_text
+        super().__init__(*args, **kwargs)
+
+    def do_GET(self) -> None:
+        "validate Host header and serve HTML response"
+
+        if self.headers.get("Host") != CHISEL_HOSTNAME:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Unexpected Host header")
+            return
+
+        body = render_html_body(self.expected_text)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+        with self.server.request_lock:
+            self.server.successful_requests += 1
+
+
 def interrupted(signum: int, _frame: object) -> None:
     "exit immediately when interrupted by a signal"
 
@@ -300,6 +330,7 @@ def run_pytest(name: str) -> None:
         "-v",
         "--tb=short",
         "--ignore=test/test_managed.py",
+        "--ignore=test/test_chisel.py",
         f"--junitxml={CONTAINER_ARTIFACTS}/pytest.xml",
     )
 
@@ -440,10 +471,11 @@ def create_tls_context(cert: Path, key: Path) -> ssl.SSLContext:
 def start_test_server(
     handler: partial,
     tls_context: ssl.SSLContext | None = None,
+    bind_host: str = BIND_ALL_HOST,
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
     "start a background threading http or https server"
 
-    server = ThreadingHTTPServer((BIND_ALL_HOST, EPHEMERAL_PORT), handler)
+    server = ThreadingHTTPServer((bind_host, EPHEMERAL_PORT), handler)
     server.successful_requests = 0
     server.request_lock = threading.Lock()
 
@@ -584,6 +616,135 @@ def run_managed_suite(test_image: str, run_id: str) -> None:
         docker("network", "rm", network)
 
 
+def wait_for_container_log(name: str, marker: str, timeout: float) -> None:
+    "wait until container logs contain marker, failing fast if container exits"
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        logs = subprocess.run(
+            ["docker", "logs", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        ).stdout
+        if marker in logs:
+            return
+        state = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if state != "true":
+            raise RuntimeError(f"Container {name} exited before {marker!r}:\n{logs}")
+        time.sleep(POLL_INTERVAL_SECONDS)
+    raise RuntimeError(f"Timed out waiting for {marker!r} in container {name}.")
+
+
+def wait_for_chisel_client(
+    process: subprocess.Popen[bytes],
+    log_path: Path,
+    timeout: float,
+) -> None:
+    "wait until the host chisel client establishes its reverse tunnel"
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        output = log_path.read_text(errors="replace") if log_path.exists() else ""
+        if "Connected" in output:
+            return
+        if process.poll() is not None:
+            raise RuntimeError(f"chisel client exited early ({process.returncode}):\n{output}")
+        time.sleep(POLL_INTERVAL_SECONDS)
+    output = log_path.read_text(errors="replace") if log_path.exists() else ""
+    raise RuntimeError(f"Timed out waiting for chisel client connection:\n{output}")
+
+
+def run_chisel_suite(test_image: str, run_id: str) -> None:
+    "verify managed-mode chisel reverse tunnel to a 127.0.0.1-only host server"
+
+    name = f"loophole-chisel-{run_id}"
+    artifacts = ARTIFACTS / run_id / "chisel"
+    artifacts.mkdir(parents=True)
+    expected_text = f"Host loopback reached via chisel tunnel: {run_id}"
+    handler = partial(LoopbackTunnelService, expected_text=expected_text)
+    server, thread = start_test_server(handler, bind_host=LOOPBACK_IP)
+    host_port = server.server_port
+    chisel_client: subprocess.Popen[bytes] | None = None
+    chisel_log_path = artifacts / "chisel-client.log"
+
+    try:
+        with TemporaryDirectory(prefix="loophole-chisel-") as directory:
+            docker(
+                "run",
+                "--detach",
+                "--name",
+                name,
+                f"--shm-size={CONTAINER_SHM_SIZE}",
+                "-p",
+                f"{LOOPBACK_IP}:0:{CHISEL_PORT}",
+                "--env",
+                f'LOOPHOLE_MAP="{LOOPBACK_IP}:{host_port}": {CHISEL_HOSTNAME}',
+                "--env",
+                f"TEST_CHISEL_URL=https://{CHISEL_HOSTNAME}/",
+                "--env",
+                f"TEST_EXPECTED_TEXT={expected_text}",
+                test_image,
+            )
+
+            wait_for_container_log(
+                name,
+                f"chisel reverse tunnel server ready on port {CHISEL_PORT}",
+                CHISEL_READY_TIMEOUT_SECONDS,
+            )
+            port_output = docker("port", name, f"{CHISEL_PORT}/tcp", capture_output=True, text=True)
+            published_port = port_output.stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+
+            chisel_bin = Path(directory) / "chisel"
+            docker("cp", f"{name}:/usr/local/bin/chisel", str(chisel_bin))
+            chisel_bin.chmod(0o755)
+
+            with chisel_log_path.open("wb") as chisel_log:
+                chisel_client = subprocess.Popen(
+                    [
+                        str(chisel_bin),
+                        "client",
+                        f"http://{LOOPBACK_IP}:{published_port}",
+                        f"R:{LOOPBACK_IP}:{host_port}:{LOOPBACK_IP}:{host_port}",
+                    ],
+                    stdout=chisel_log,
+                    stderr=subprocess.STDOUT,
+                )
+
+            wait_for_chisel_client(chisel_client, chisel_log_path, CHISEL_READY_TIMEOUT_SECONDS)
+
+            docker(
+                "exec",
+                name,
+                *UV_RUN,
+                "pytest",
+                "-v",
+                "--tb=short",
+                "test/test_chisel.py",
+                f"--junitxml={CONTAINER_ARTIFACTS}/pytest.xml",
+            )
+            copy_and_verify_screenshot(name, artifacts, "chisel")
+            assert server.successful_requests > 0
+    finally:
+        if chisel_client is not None:
+            chisel_client.terminate()
+            try:
+                chisel_client.wait(timeout=THREAD_JOIN_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                chisel_client.kill()
+                chisel_client.wait()
+        collect_container_artifacts(name, artifacts)
+        remove_container(name)
+        stop_servers([server], [thread])
+
+
 def main() -> None:
     "entry point for executing end-to-end integration tests"
 
@@ -612,6 +773,7 @@ def main() -> None:
             assert all(server.successful_requests > 0 for server in servers)
 
     run_managed_suite(test_image, run_id)
+    run_chisel_suite(test_image, run_id)
 
 
 if __name__ == "__main__":

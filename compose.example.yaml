@@ -14,10 +14,16 @@ services:
     #   - ${LOCALIAS_CA_PATH}:/usr/local/share/ca-certificates/localias.crt:ro
     # Alternative: generate aliases and certificates in this container as root.
     # Omit the external CA settings above to select managed mode.
+    # Managed mode also runs a chisel reverse-tunnel server on LOOPHOLE_CHISEL_PORT
+    # (default 3001; set to 0 to disable) so host services bound only to 127.0.0.1
+    # can tunnel in without extra_hosts, 0.0.0.0 binds, or host firewall rules:
+    #   chisel client http://127.0.0.1:3001 R:127.0.0.1:8000:127.0.0.1:8000
     # environment:
     #   LOOPHOLE_MAP: |
     #     "web:8000": app.test
     #     "frontend:5173": frontend.test
+    #     "127.0.0.1:8000": host-app.test
+    #   LOOPHOLE_CHISEL_PORT: "3001"
     # Or mount the same endpoint-to-domain YAML map read-only:
     # environment:
     #   LOOPHOLE_MAP_FILE: /config/routes.yaml
@@ -27,5 +33,7 @@ services:
     # and mount a writable volume at /var/lib/loophole.
     ports:
       - "127.0.0.1:3000:3000"
+      # Publish the chisel server port when tunneling host 127.0.0.1 services in managed mode:
+      # - "127.0.0.1:3001:3001"
     shm_size: 1gb
 # Other Compose services connect to ws://chrome:3000.

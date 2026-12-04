@@ -1,5 +1,6 @@
 "Configure localias and supervise the selected proxy and container command"
 
+import http.client
 import ipaddress
 import json
 import logging
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection, Sequence
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,7 +26,10 @@ POLL_INTERVAL = 0.1
 PROBE_TIMEOUT = 1
 HTTP_PORT = 80
 HTTPS_PORT = 443
+DEFAULT_PLAYWRIGHT_PORT = 3000
+DEFAULT_CHISEL_PORT = 3001
 LOOPBACK_HOST = "127.0.0.1"
+CHISEL_BIND_HOST = "0.0.0.0"
 MAX_DOMAIN_LENGTH = 253
 MAX_TCP_PORT = 65_535
 SIGNAL_EXIT_OFFSET = 128
@@ -130,6 +135,33 @@ def assert_valid_endpoints(routes: dict[str, str]) -> None:
             raise ValueError(f"Upstream would loop back to localias: {endpoint}")
 
 
+def read_chisel_port() -> int | None:
+    "Read and validate LOOPHOLE_CHISEL_PORT, returning None when disabled"
+
+    raw = os.environ.get("LOOPHOLE_CHISEL_PORT")
+    if raw is None or raw == "":
+        port = DEFAULT_CHISEL_PORT
+    else:
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"Invalid LOOPHOLE_CHISEL_PORT: {raw}")
+        port = int(raw)
+        if port > MAX_TCP_PORT:
+            raise ValueError(f"Invalid LOOPHOLE_CHISEL_PORT: {raw}")
+        if port == 0:
+            return None
+
+    reserved = {HTTP_PORT, HTTPS_PORT}
+    raw_playwright_port = os.environ.get("PLAYWRIGHT_PORT")
+    if raw_playwright_port is None or raw_playwright_port == "":
+        reserved.add(DEFAULT_PLAYWRIGHT_PORT)
+    elif raw_playwright_port.isascii() and raw_playwright_port.isdigit():
+        reserved.add(int(raw_playwright_port))
+
+    if port in reserved:
+        raise ValueError(f"LOOPHOLE_CHISEL_PORT conflicts with reserved port: {port}")
+    return port
+
+
 def wait_ready(config: Path, domains: Collection[str], proxy: subprocess.Popen[bytes]) -> Path:
     "Warm on-demand certificates with TLS handshakes, without contacting upstreams"
 
@@ -159,6 +191,29 @@ def wait_ready(config: Path, domains: Collection[str], proxy: subprocess.Popen[b
     raise RuntimeError(f"Localias did not become ready within {STARTUP_TIMEOUT}s.")
 
 
+def wait_chisel_ready(port: int, chisel: subprocess.Popen[bytes]) -> None:
+    "Wait until the chisel server answers /health on loopback"
+
+    deadline = time.monotonic() + STARTUP_TIMEOUT
+    while time.monotonic() < deadline:
+        if chisel.poll() is not None:
+            raise RuntimeError("Chisel exited before readiness.")
+        try:
+            connection = http.client.HTTPConnection(LOOPBACK_HOST, port, timeout=PROBE_TIMEOUT)
+            try:
+                connection.request("GET", "/health")
+                response = connection.getresponse()
+                body = response.read().strip()
+            finally:
+                connection.close()
+            if response.status == HTTPStatus.OK and body == b"OK" and chisel.poll() is None:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(POLL_INTERVAL)
+    raise RuntimeError(f"Chisel did not become ready within {STARTUP_TIMEOUT}s.")
+
+
 def signal_group(process: subprocess.Popen[bytes], signum: int) -> None:
     try:
         os.killpg(process.pid, signum)
@@ -179,14 +234,18 @@ def stop(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def supervise(command: Sequence[str], is_proxy_alive: Callable[[], bool]) -> int:
-    "Stop the command when its proxy exits, and clean up the command's descendants"
+def supervise(
+    command: Sequence[str],
+    services: Sequence[tuple[str, Callable[[], bool]]],
+) -> int:
+    "Stop the command when any supervised service exits, and clean up descendants"
 
     with subprocess.Popen(command, start_new_session=True) as process:
         try:
             while (return_code := process.poll()) is None:
-                if not is_proxy_alive():
-                    raise RuntimeError("Proxy exited unexpectedly; stopping command.")
+                for name, is_alive in services:
+                    if not is_alive():
+                        raise RuntimeError(f"{name} exited unexpectedly; stopping command.")
                 time.sleep(POLL_INTERVAL)
             return return_code if return_code >= 0 else SIGNAL_EXIT_OFFSET - return_code
         finally:
@@ -194,22 +253,48 @@ def supervise(command: Sequence[str], is_proxy_alive: Callable[[], bool]) -> int
 
 
 def run_managed(command: Sequence[str]) -> int:
-    "Trust localias certificates before starting the container command"
+    "Trust localias certificates and run optional chisel server before the container command"
 
     routes = read_routes()
+    chisel_port = read_chisel_port()
     with TemporaryDirectory(prefix="loophole.") as directory:
         config = Path(directory) / "localias.yaml"
         config.write_text(yaml.safe_dump(routes, sort_keys=False))
         config.chmod(0o600)
         localias = ["localias", "--configfile", config]
         subprocess.run([*localias, "list", "--json"], check=True, stdout=subprocess.DEVNULL)
+        chisel: subprocess.Popen[bytes] | None = None
         with subprocess.Popen([*localias, "run"], start_new_session=True) as proxy:
             try:
                 ca_path = wait_ready(config, routes, proxy)
                 subprocess.run([CA_TRUST_COMMAND_PATH, ca_path], check=True)
                 log.info("localias https ready; generated ca trusted")
-                return supervise(command, lambda: proxy.poll() is None)
+                services: list[tuple[str, Callable[[], bool]]] = [
+                    ("Localias", lambda: proxy.poll() is None),
+                ]
+                if chisel_port is not None:
+                    chisel = subprocess.Popen(
+                        [
+                            "chisel",
+                            "server",
+                            "--host",
+                            CHISEL_BIND_HOST,
+                            "--port",
+                            str(chisel_port),
+                            "--reverse",
+                        ],
+                        start_new_session=True,
+                    )
+                    wait_chisel_ready(chisel_port, chisel)
+                    log.info("chisel reverse tunnel server ready on port %d", chisel_port)
+                    chisel_process = chisel
+                    services.append(("Chisel", lambda: chisel_process.poll() is None))
+                else:
+                    log.info("chisel reverse tunnel disabled (LOOPHOLE_CHISEL_PORT=0)")
+                return supervise(command, services)
             finally:
+                if chisel is not None:
+                    stop(chisel)
                 stop(proxy)
 
 
@@ -243,7 +328,7 @@ def main(mode: str, arguments: tuple[str, ...]) -> None:
         sys.exit(run_managed(arguments))
 
     pid, *command = arguments
-    sys.exit(supervise(command, lambda: is_relay_alive(int(pid))))
+    sys.exit(supervise(command, [("Proxy", lambda: is_relay_alive(int(pid)))]))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ def environment(tmp_path, **overrides):
         "LOOPHOLE_CA_CERT_B64": "",
         "LOOPHOLE_MAP": "",
         "LOOPHOLE_MAP_FILE": "",
+        "LOOPHOLE_CHISEL_PORT": "3001",
+        "PLAYWRIGHT_PORT": "3000",
         **overrides,
     }
 
@@ -273,3 +275,101 @@ def test_failed_generated_ca_import_stops_immediately(tmp_path):
     assert result.returncode == 1
     assert "loophole-trust-ca" in result.stderr
     assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize(
+    ("chisel_port", "extra_env"),
+    [
+        ("-1", {}),
+        ("65536", {}),
+        ("not-a-port", {}),
+        ("3001\nmalicious", {}),
+        ("80", {}),
+        ("443", {}),
+        ("3000", {}),
+        ("4000", {"PLAYWRIGHT_PORT": "4000"}),
+        ("", {"PLAYWRIGHT_PORT": "3001"}),
+    ],
+)
+def test_invalid_chisel_ports_stop_before_command(tmp_path, chisel_port, extra_env):
+    result = entrypoint(
+        tmp_path,
+        LOOPHOLE_MAP='"unavailable:8000": invalid-chisel.loophole.test',
+        LOOPHOLE_CHISEL_PORT=chisel_port,
+        **extra_env,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ValueError" in result.stderr
+    assert not (tmp_path / "state").exists()
+
+
+def test_chisel_disabled(tmp_path):
+    code = (
+        "import socket, subprocess, sys; "
+        "assert not subprocess.run(['pgrep', '-x', 'chisel'], capture_output=True).stdout; "
+        "s = socket.socket(); "
+        "assert s.connect_ex(('127.0.0.1', 3001)) != 0; "
+        "s.close(); "
+        f"sys.exit({PASSTHROUGH_STATUS})"
+    )
+    result = subprocess.run(
+        [ENTRYPOINT, "python3", "-c", code],
+        env=environment(
+            tmp_path,
+            LOOPHOLE_MAP='"unavailable:8000": no-chisel.loophole.test',
+            LOOPHOLE_CHISEL_PORT="0",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode == PASSTHROUGH_STATUS, result.stdout + result.stderr
+    assert "chisel reverse tunnel disabled" in result.stderr
+
+
+def test_chisel_custom_port(tmp_path):
+    code = (
+        "import socket, sys; "
+        "socket.create_connection(('127.0.0.1', 3099), timeout=2).close(); "
+        "s = socket.socket(); "
+        "assert s.connect_ex(('127.0.0.1', 3001)) != 0; "
+        "s.close(); "
+        f"sys.exit({PASSTHROUGH_STATUS})"
+    )
+    result = subprocess.run(
+        [ENTRYPOINT, "python3", "-c", code],
+        env=environment(
+            tmp_path,
+            LOOPHOLE_MAP='"unavailable:8000": custom-chisel.loophole.test',
+            LOOPHOLE_CHISEL_PORT="3099",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode == PASSTHROUGH_STATUS, result.stdout + result.stderr
+    assert "chisel reverse tunnel server ready on port 3099" in result.stderr
+    assert not subprocess.run(["pgrep", "-x", "chisel"], capture_output=True).stdout
+
+
+def test_chisel_death_stops_command(running_localias):
+    process, _ = running_localias
+    chisel_pid = int(subprocess.check_output(["pgrep", "-x", "chisel"], text=True).strip())
+    os.kill(chisel_pid, signal.SIGKILL)
+    assert process.wait(timeout=10) == 1
+    assert not subprocess.run(["pgrep", "-x", "localias"], capture_output=True).stdout
+
+
+def test_chisel_listener_conflict(tmp_path):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        result = entrypoint(
+            tmp_path,
+            LOOPHOLE_MAP='"unavailable:8000": chisel-conflict.loophole.test',
+            LOOPHOLE_CHISEL_PORT=str(port),
+        )
+    assert result.returncode == 1
+    assert "Chisel exited before readiness" in result.stderr
+    assert not subprocess.run(["pgrep", "-x", "localias"], capture_output=True).stdout

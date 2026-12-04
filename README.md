@@ -87,7 +87,32 @@ services:
     shm_size: 1gb
 ```
 
-Join `chrome` and your application services to the same Compose network. Your Playwright browser can then navigate to `https://app.test` and `https://frontend.test`. HTTP requests redirect to HTTPS. Upstream connections use HTTP; endpoints have no scheme or path. Literal IPs and bracketed IPv6 endpoints such as `"[fd00::5]:8000"` are also supported. `127.0.0.1` refers to the browser container, and host applications must still listen on an interface reachable from Docker.
+Join `chrome` and your application services to the same Compose network. Your Playwright browser can then navigate to `https://app.test` and `https://frontend.test`. HTTP requests redirect to HTTPS. Upstream connections use HTTP; endpoints have no scheme or path. Literal IPs and bracketed IPv6 endpoints such as `"[fd00::5]:8000"` are also supported. `127.0.0.1` refers to the browser container, which pairs with the built-in chisel reverse tunnel below to reach host loopback servers without binding them to `0.0.0.0`.
+
+#### Reverse-tunneling host `127.0.0.1` services with chisel
+
+In managed mode, the container also runs a [chisel](https://github.com/jpillora/chisel) reverse-tunnel server on `LOOPHOLE_CHISEL_PORT` (default `3001`, exposed alongside port `3000`). Host test runners can connect outbound to the container and forward traffic back to a host `127.0.0.1:<port>` server, avoiding `0.0.0.0` test-server binds, `host.docker.internal`, and host inbound firewall (`ufw`/`firewalld`) rules:
+
+```yaml
+services:
+  chrome:
+    image: ghcr.io/iloveitaly/playwright-loophole:v1.50.0-noble
+    environment:
+      LOOPHOLE_MAP: |
+        "127.0.0.1:8000": app.test
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3001:3001"
+    shm_size: 1gb
+```
+
+From the host, attach a chisel client to forward container `127.0.0.1:8000` back to your host `127.0.0.1:8000` server:
+
+```sh
+chisel client http://127.0.0.1:3001 R:127.0.0.1:8000:127.0.0.1:8000
+```
+
+Chromium inside the container can then load `https://app.test/` with a trusted certificate while the host server stays bound strictly to `127.0.0.1:8000`. Set `LOOPHOLE_CHISEL_PORT=0` to disable the chisel server. `LOOPHOLE_CHISEL_PORT` must be `0` or a TCP port in `1..65535` that does not collide with `80`, `443`, or `PLAYWRIGHT_PORT`.
 
 For a mounted configuration, put the same endpoint-to-domain mapping in `routes.yaml`:
 
@@ -109,7 +134,7 @@ Supply only one map source. The container validates the map and writes a private
 
 An explicitly supplied missing or invalid CA fails startup. Base64 retains precedence over the path. Managed mode uses ports 80/443 and ignores the host relay address/port overrides.
 
-Startup waits up to 30 seconds for localias and verifies TLS for every domain before launching Playwright. This generates on-demand certificates and imports the CA into the active user's NSS database; upstream applications can become available later. The main command's exit stops localias, and unexpected proxy exit stops the command with a failure.
+Startup waits up to 30 seconds for localias and verifies TLS for every domain before trusting the generated CA, starting the chisel reverse-tunnel server (when `LOOPHOLE_CHISEL_PORT` is non-zero), and launching Playwright. This generates on-demand certificates and imports the CA into the active user's NSS database; upstream applications and chisel clients can become available later. The main command's exit stops both localias and chisel, and unexpected exit of either service stops the command with a failure.
 
 Localias state defaults to `$HOME/.local/state/localias`. To retain the generated CA across container recreation, set `XDG_STATE_HOME=/var/lib/loophole` and mount a writable volume there. Treat that volume as private: it contains the CA signing keys. Generated CA state is separate from the external CA mount path and does not change the selected mode on restart.
 
@@ -120,6 +145,7 @@ Localias state defaults to `$HOME/.local/state/localias`. To retain the generate
 | `LOOPHOLE_ENABLED` | `1` | Set `0` to bypass both proxy modes, including under host networking. |
 | `LOOPHOLE_MAP` | | Inline YAML mapping upstream `host:port` endpoints to domain names; selects managed mode when no external CA is supplied. |
 | `LOOPHOLE_MAP_FILE` | | Path to a YAML map file; mutually exclusive with `LOOPHOLE_MAP`. |
+| `LOOPHOLE_CHISEL_PORT` | `3001` | Managed-mode `chisel` reverse-tunnel server port. Set `0` to disable. Cannot collide with `80`, `443`, or `PLAYWRIGHT_PORT`. |
 | `LOOPHOLE_TARGET_IP` | auto | Literal IPv4/IPv6 host address override. |
 | `LOOPHOLE_HTTP_PORT` | `80` | Host relay HTTP listener and target port. |
 | `LOOPHOLE_HTTPS_PORT` | `443` | Host relay HTTPS listener and target port. |
@@ -188,7 +214,7 @@ The full suite runs once as `root` and once as `pwuser`:
 - `test/test_relay.py`: HTTP and HTTPS connections over IPv4 and IPv6 loopback with `Host` header and TLS SNI checks.
 - `test/test_browser.py`: custom-host HTTP navigation, a nonempty PNG screenshot, expected page text, HTTPS navigation using NSS trust, and the loaded QUIC policy.
 
-An additional managed-mode suite (`test/test_managed.py`) runs as root on an isolated Docker network with two sibling HTTP services. It exercises map validation, inline/file inputs, external CA precedence, generated CA trust in Chromium, distinct upstream routing with preserved Host headers, IPv6, WebSockets, HTTP redirects, persisted state, listener conflicts, and proxy shutdown. It supplies no external CA or host localias and does not use the hosts-file test helper.
+An additional managed-mode suite (`test/test_managed.py`) runs as root on an isolated Docker network with two sibling HTTP services. It exercises map validation, inline/file inputs, external CA precedence, generated CA trust in Chromium, distinct upstream routing with preserved Host headers, IPv6, WebSockets, HTTP redirects, persisted state, listener conflicts, chisel port validation/disabling, and proxy/chisel shutdown. It supplies no external CA or host localias and does not use the hosts-file test helper. A separate host-tunnel suite (`test/test_chisel.py`) binds an HTTP server strictly to `127.0.0.1` on the host, connects `chisel client` to the container's published port `3001`, and verifies Chromium loads the mapped `https://` domain without TLS errors.
 
 `test/hosts.py` uses `python-hosts` to add `service.loophole.test` to the container's `/etc/hosts` file and remove it during cleanup, checking both steps. When testing as `pwuser`, only that hosts-file helper runs as root; pytest and the browsers run as `pwuser`. HTTPS browser tests navigate to `fixture.localhost`, which goes through Chromium's built-in localhost resolver without a hosts-file entry or ignored certificate errors. The suite requires IPv6 loopback and fails if `::1` is unavailable instead of skipping those checks.
 

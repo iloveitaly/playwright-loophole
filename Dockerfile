@@ -28,6 +28,18 @@ RUN case "$TARGETARCH" in \
     && echo "$checksum  /usr/local/bin/localias" | sha256sum --check \
     && chmod 755 /usr/local/bin/localias
 
+RUN version=1.12.0 \
+    && case "$TARGETARCH" in \
+      amd64) checksum=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6 ;; \
+      arm64) checksum=2ec6152cd2c74fe0146d4d79e4e7aa174521368c56e433d55e023a92ea404ec3 ;; \
+      *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/jpillora/chisel/releases/download/v${version}/chisel_${version}_linux_${TARGETARCH}.gz" -o /tmp/chisel.gz \
+    && echo "$checksum  /tmp/chisel.gz" | sha256sum --check \
+    && gunzip -c /tmp/chisel.gz > /usr/local/bin/chisel \
+    && rm -f /tmp/chisel.gz \
+    && chmod 755 /usr/local/bin/chisel
+
 # upstream image contains browser binaries, but no npm driver
 RUN version="${PLAYWRIGHT_VERSION#v}" && version="${version%-*}" \
     && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --global "playwright@$version" "@playwright/test@$version" \
@@ -46,9 +58,10 @@ COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 trust-ca.sh /usr/local/bin/loophole-trust-ca
 COPY runtime.py /usr/local/lib/loophole/runtime.py
 
-ENV PLAYWRIGHT_PORT=3000
+ENV PLAYWRIGHT_PORT=3000 \
+    LOOPHOLE_CHISEL_PORT=3001
 
-EXPOSE 3000
+EXPOSE 3000 3001
 
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/docker-entrypoint.sh"]
 
