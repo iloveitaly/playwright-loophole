@@ -33,5 +33,8 @@ services:
       - "127.0.0.1:3000:3000"
       # Publish the chisel server port when tunneling host 127.0.0.1 services in managed mode:
       # - "127.0.0.1:3001:3001"
+      # Or override command with ["loophole-cdp"] and publish LOOPHOLE_CDP_PORT (default 9222)
+      # for a persistent headless Chromium CDP endpoint:
+      # - "127.0.0.1:9222:9222"
     shm_size: 1gb
 # Other Compose services connect to ws://chrome:3000.

@@ -138,6 +138,25 @@ Startup waits up to 30 seconds for localias and verifies TLS for every domain be
 
 Localias state defaults to `$HOME/.local/state/localias`. To retain the generated CA across container recreation, set `XDG_STATE_HOME=/var/lib/loophole` and mount a writable volume there. Treat that volume as private: it contains the CA signing keys. Generated CA state is separate from the external CA mount path and does not change the selected mode on restart.
 
+### Persistent headless Chromium CDP (`loophole-cdp`)
+
+To expose a persistent headless Chromium instance over Chrome DevTools Protocol (for tools like `chrome-devtools-mcp` or `playwright.chromium.connect_over_cdp`) without altering the default `playwright run-server` container, override the service command with `loophole-cdp`:
+
+```yaml
+services:
+  chrome-cdp:
+    image: ghcr.io/iloveitaly/playwright-loophole:v1.50.0-noble
+    command: ["loophole-cdp"]
+    environment:
+      LOOPHOLE_MAP: |
+        "web:8000": app.test
+    ports:
+      - "127.0.0.1:9222:9222"
+    shm_size: 1gb
+```
+
+`loophole-cdp` launches full Chromium (preserving `HOME` so `$HOME/.pki/nssdb` CA trust applies) on an ephemeral loopback port and binds a CDP reverse proxy on `0.0.0.0:${LOOPHOLE_CDP_PORT}` (default `9222`) only after Chromium is ready. The proxy rewrites inbound `Host` headers to loopback to satisfy Chromium's DNS-rebinding check, rewrites `/json*` `webSocketDebuggerUrl` entries back to the client's `Host` header, and splices WebSocket upgrades (`/devtools/...`) bidirectionally.
+
 ### Environment variables
 
 | Environment variable | Default | Purpose |
@@ -146,6 +165,7 @@ Localias state defaults to `$HOME/.local/state/localias`. To retain the generate
 | `LOOPHOLE_MAP` | | Inline YAML mapping upstream `host:port` endpoints to domain names; selects managed mode when no external CA is supplied. |
 | `LOOPHOLE_MAP_FILE` | | Path to a YAML map file; mutually exclusive with `LOOPHOLE_MAP`. |
 | `LOOPHOLE_CHISEL_PORT` | `3001` | Managed-mode `chisel` reverse-tunnel server port. Set `0` to disable. Cannot collide with `80`, `443`, or `PLAYWRIGHT_PORT`. |
+| `LOOPHOLE_CDP_PORT` | `9222` | Listen port for the opt-in `loophole-cdp` reverse proxy. Must be in `1..65535` and cannot collide with `80`, `443`, or `LOOPHOLE_CHISEL_PORT`. |
 | `LOOPHOLE_TARGET_IP` | auto | Literal IPv4/IPv6 host address override. |
 | `LOOPHOLE_HTTP_PORT` | `80` | Host relay HTTP listener and target port. |
 | `LOOPHOLE_HTTPS_PORT` | `443` | Host relay HTTPS listener and target port. |
@@ -199,7 +219,7 @@ The full suite runs once as `root` and once as `pwuser`:
 - `test/test_relay.py`: HTTP and HTTPS connections over IPv4 and IPv6 loopback with `Host` header and TLS SNI checks.
 - `test/test_browser.py`: custom-host HTTP navigation, a nonempty PNG screenshot, expected page text, HTTPS navigation using NSS trust, and the loaded QUIC policy.
 
-An additional managed-mode suite (`test/test_managed.py`) runs as root on an isolated Docker network with two sibling HTTP services. It exercises map validation, inline/file inputs, external CA precedence, generated CA trust in Chromium, distinct upstream routing with preserved Host headers, IPv6, WebSockets, HTTP redirects, persisted state, listener conflicts, chisel port validation/disabling, and proxy/chisel shutdown. It supplies no external CA or host localias and does not use the hosts-file test helper. A separate host-tunnel suite (`test/test_chisel.py`) binds an HTTP server strictly to `127.0.0.1` on the host, connects `chisel client` to the container's published port `3001`, and verifies Chromium loads the mapped `https://` domain without TLS errors.
+An additional managed-mode suite (`test/test_managed.py`) runs as root on an isolated Docker network with two sibling HTTP services. It exercises map validation, inline/file inputs, external CA precedence, generated CA trust in Chromium, distinct upstream routing with preserved Host headers, IPv6, WebSockets, HTTP redirects, persisted state, listener conflicts, chisel port validation/disabling, and proxy/chisel shutdown. It supplies no external CA or host localias and does not use the hosts-file test helper. A separate host-tunnel suite (`test/test_chisel.py`) binds an HTTP server strictly to `127.0.0.1` on the host, connects `chisel client` to the container's published port `3001`, and verifies Chromium loads the mapped `https://` domain without TLS errors. A CDP suite (`test/test_cdp.py`) runs `command: ["loophole-cdp"]` in managed mode behind a non-IP network alias and verifies `/json*` `webSocketDebuggerUrl` rewriting, WebSocket upgrade splicing, Playwright `connect_over_cdp` over localias HTTPS, full Chromium policy support, port validation, crash propagation, and `SIGTERM` cleanup.
 
 `test/hosts.py` uses `python-hosts` to add `service.loophole.test` to the container's `/etc/hosts` file and remove it during cleanup, checking both steps. When testing as `pwuser`, only that hosts-file helper runs as root; pytest and the browsers run as `pwuser`. HTTPS browser tests navigate to `fixture.localhost`, which goes through Chromium's built-in localhost resolver without a hosts-file entry or ignored certificate errors. The suite requires IPv6 loopback and fails if `::1` is unavailable instead of skipping those checks.
 

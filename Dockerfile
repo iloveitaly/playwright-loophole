@@ -60,12 +60,14 @@ RUN mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /et
 
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 trust-ca.sh /usr/local/bin/loophole-trust-ca
+COPY --chmod=755 loophole_cdp.py /usr/local/bin/loophole-cdp
 COPY runtime.py /usr/local/lib/loophole/runtime.py
 
 ENV PLAYWRIGHT_PORT=3000 \
-    LOOPHOLE_CHISEL_PORT=3001
+    LOOPHOLE_CHISEL_PORT=3001 \
+    LOOPHOLE_CDP_PORT=9222
 
-EXPOSE 3000 3001
+EXPOSE 3000 3001 9222
 
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/docker-entrypoint.sh"]
 

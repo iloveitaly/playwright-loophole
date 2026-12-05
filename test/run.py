@@ -32,6 +32,8 @@ HOSTNAME = "service.loophole.test"
 TLS_HOSTNAME = "fixture.localhost"
 CHISEL_HOSTNAME = "host-tunnel.loophole.test"
 CHISEL_PORT = 3001
+CDP_PORT = 9222
+CDP_HOSTNAME = "chrome-dev.loophole.internal"
 CHISEL_READY_TIMEOUT_SECONDS = 45
 POLL_INTERVAL_SECONDS = 0.1
 ROOT_CA_COMMON_NAME = "Loophole test root"
@@ -331,6 +333,7 @@ def run_pytest(name: str) -> None:
         "--tb=short",
         "--ignore=test/test_managed.py",
         "--ignore=test/test_chisel.py",
+        "--ignore=test/test_cdp.py",
         f"--junitxml={CONTAINER_ARTIFACTS}/pytest.xml",
     )
 
@@ -745,6 +748,94 @@ def run_chisel_suite(test_image: str, run_id: str) -> None:
         stop_servers([server], [thread])
 
 
+def run_cdp_suite(test_image: str, run_id: str) -> None:
+    "verify loophole-cdp across a sibling container using a non-IP hostname and managed localias"
+
+    network = f"loophole-cdp-{run_id}"
+    upstream_name = f"{network}-one"
+    cdp_name = f"{network}-cdp"
+    client_name = f"{network}-client"
+    artifacts = ARTIFACTS / run_id / "cdp"
+    artifacts.mkdir(parents=True)
+    docker("network", "create", network)
+    try:
+        docker(
+            "run",
+            "--detach",
+            "--name",
+            upstream_name,
+            "--network",
+            network,
+            "--network-alias",
+            "managed-one",
+            "--entrypoint",
+            "uv",
+            "--env",
+            "FIXTURE_NAME=one",
+            test_image,
+            "run",
+            "--no-sync",
+            "python",
+            "test/managed_service.py",
+        )
+        docker(
+            "run",
+            "--detach",
+            "--name",
+            cdp_name,
+            "--network",
+            network,
+            "--network-alias",
+            CDP_HOSTNAME,
+            f"--shm-size={CONTAINER_SHM_SIZE}",
+            "--env",
+            'LOOPHOLE_MAP="managed-one:8000": one.loophole.test',
+            test_image,
+            "loophole-cdp",
+        )
+        wait_for_container_log(
+            cdp_name,
+            f"cdp proxy listening on {BIND_ALL_HOST}:{CDP_PORT}",
+            CHISEL_READY_TIMEOUT_SECONDS,
+        )
+        docker(
+            "run",
+            "--detach",
+            "--name",
+            client_name,
+            "--network",
+            network,
+            f"--shm-size={CONTAINER_SHM_SIZE}",
+            "--env",
+            "LOOPHOLE_ENABLED=0",
+            test_image,
+        )
+        docker(
+            "exec",
+            client_name,
+            *UV_RUN,
+            "pytest",
+            "-v",
+            "--tb=short",
+            "test/test_cdp.py",
+            f"--junitxml={CONTAINER_ARTIFACTS}/pytest.xml",
+        )
+        copy_and_verify_screenshot(client_name, artifacts, "cdp")
+    finally:
+        cdp_logs = subprocess.run(
+            ["docker", "logs", cdp_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        (artifacts / "cdp-container.log").write_bytes(cdp_logs.stdout)
+        collect_container_artifacts(client_name, artifacts)
+        remove_container(client_name)
+        remove_container(cdp_name)
+        remove_container(upstream_name)
+        docker("network", "rm", network)
+
+
 def main() -> None:
     "entry point for executing end-to-end integration tests"
 
@@ -774,6 +865,7 @@ def main() -> None:
 
     run_managed_suite(test_image, run_id)
     run_chisel_suite(test_image, run_id)
+    run_cdp_suite(test_image, run_id)
 
 
 if __name__ == "__main__":
