@@ -1,8 +1,16 @@
 # Route Playwright Container Loopback to Host Services
 
-When running browser tests inside Docker against local dev environments, loopback networking is a classic headache. If your web app or reverse proxy (like localias, Caddy, or Nginx) binds to the host, requests from containerized Chromium to `localhost` or local `.test` domains hit the container's own loopback interface instead of the host machine.
+I run my web app and `pytest` suite on the host, but I want headless Chromium in Docker so macOS, Linux, and CI all render with the same Chromium build and Ubuntu fonts (essential for visual snapshot tests). I also want coding agents using `chrome-devtools-mcp` to drive a persistent headless browser against my local dev servers without interfering with test runs.
 
-I put together this Playwright Docker image to bridge that gap cleanly. It runs an HAProxy TCP relay inside the container that transparently forwards loopback traffic on ports 80 and 443 to your host. TLS passes through untouched so SNI and HTTP `Host` headers reach the host intact. The container also listens on IPv6 loopback when `::1` is present, imports your local root CA into Chromium's NSS database, and enforces a managed policy disabling QUIC so traffic never bypasses the proxy.
+Once Chromium is inside Docker, reaching local dev servers is a pain. Requests to `localhost` or `.test` domains hit the container's own loopback interface instead of your host. Getting traffic back to the host usually means binding dev servers to `0.0.0.0`, poking holes in your Linux firewall (`ufw`, `firewalld`, etc), and keeping host `/etc/hosts` + root CA certs synced into the container.
+
+This image wraps the official Playwright Docker image so containerized Chromium can hit your local `https://*.test` domains:
+
+* **Container-managed mode (`LOOPHOLE_MAP`).** Runs `localias` inside the container (generating and trusting its own root CA in Chromium's NSS database) + a `chisel` reverse-tunnel server on `:3001`. Your host test runner or dev script connects outbound to forward host `127.0.0.1:<port>` into the container, so your servers stay bound to `127.0.0.1` with no host firewall rules or host `localias` setup.
+* **Persistent CDP (`loophole-cdp`).** Run the same image with `command: ["loophole-cdp"]` for a persistent headless Chromium CDP endpoint on `:9222` (for `chrome-devtools-mcp` or `connect_over_cdp`), keeping your default `:3000` Playwright test container separate.
+* **Host-relay mode.** If you already run `localias`, Caddy, or Nginx on the host, HAProxy forwards container `127.0.0.1` and `::1` ports 80/443 to your host with TLS passthrough (keeping SNI and `Host` headers intact), imports a mounted root CA into `$HOME/.pki/nssdb`, and disables QUIC by policy so requests stay on TCP.
+
+You can see this wired up in [python-starter-template](https://github.com/iloveitaly/python-starter-template) (a `chrome` service for `pytest` and a separate `chrome-dev` service running `loophole-cdp` for `chrome-devtools-mcp`).
 
 ## Installation
 
