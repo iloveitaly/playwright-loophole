@@ -1,16 +1,16 @@
 # Route Playwright Container Loopback to Host Services
 
-I run my web app and `pytest` suite on the host, but I want headless Chromium in Docker so macOS, Linux, and CI all render with the same Chromium build and Ubuntu fonts (essential for visual snapshot tests). I also want coding agents using `chrome-devtools-mcp` to drive a persistent headless browser against my local dev servers without interfering with test runs.
+I run my web app and `pytest` suite on the host, but I want headless Chromium running in Docker so macOS, Linux, and CI all render with the same browser build and Ubuntu fonts (otherwise visual snapshot tests break across machines). I also want coding agents using `chrome-devtools-mcp` to drive a persistent headless browser against my local dev servers without touching the test container.
 
-Once Chromium is inside Docker, reaching local dev servers is a pain. Requests to `localhost` or `.test` domains hit the container's own loopback interface instead of your host. Getting traffic back to the host usually means binding dev servers to `0.0.0.0`, poking holes in your Linux firewall (`ufw`, `firewalld`, etc), and keeping host `/etc/hosts` + root CA certs synced into the container.
+Once Chromium is in Docker, hitting local dev servers is a pain. Requests to `localhost` or `.test` domains go to the container's own loopback interface instead of your host. Getting traffic back to the host usually means binding dev servers to `0.0.0.0`, opening firewall rules on Linux (`ufw`, `firewalld`, etc), and syncing `/etc/hosts` and root CA certs into the container.
 
-This image wraps the official Playwright Docker image so containerized Chromium can hit your local `https://*.test` domains:
+This image wraps the official Playwright Docker image so containerized Chromium can load your local `https://*.test` domains:
 
-* **Container-managed mode (`LOOPHOLE_MAP`).** Runs `localias` inside the container (generating and trusting its own root CA in Chromium's NSS database) + a `chisel` reverse-tunnel server on `:3001`. Your host test runner or dev script connects outbound to forward host `127.0.0.1:<port>` into the container, so your servers stay bound to `127.0.0.1` with no host firewall rules or host `localias` setup.
-* **Persistent CDP (`loophole-cdp`).** Run the same image with `command: ["loophole-cdp"]` for a persistent headless Chromium CDP endpoint on `:9222` (for `chrome-devtools-mcp` or `connect_over_cdp`), keeping your default `:3000` Playwright test container separate.
-* **Host-relay mode.** If you already run `localias`, Caddy, or Nginx on the host, HAProxy forwards container `127.0.0.1` and `::1` ports 80/443 to your host with TLS passthrough (keeping SNI and `Host` headers intact), imports a mounted root CA into `$HOME/.pki/nssdb`, and disables QUIC by policy so requests stay on TCP.
+- Pass `LOOPHOLE_MAP` to run `localias` inside the container (auto-generating and trusting its own root CA in Chromium's NSS database) alongside a `chisel` reverse-tunnel server on `:3001`. Your host test runner or dev script connects outbound to forward host `127.0.0.1:<port>` into the container, so your servers stay on `127.0.0.1` with no firewall changes or host `localias` setup.
+- Override the command with `loophole-cdp` to expose a persistent headless Chromium CDP endpoint on `:9222` for `chrome-devtools-mcp` or `connect_over_cdp`, while your default `:3000` Playwright server stays dedicated to tests.
+- If you already run `localias`, Caddy, or Nginx on the host, the default host-relay mode uses HAProxy to forward container `127.0.0.1` and `::1` ports 80 and 443 to the host with TLS passthrough (so SNI and `Host` headers reach the host intact), imports your mounted root CA into `$HOME/.pki/nssdb`, and disables QUIC by Chromium policy so requests stay on TCP.
 
-You can see this wired up in [python-starter-template](https://github.com/iloveitaly/python-starter-template) (a `chrome` service for `pytest` and a separate `chrome-dev` service running `loophole-cdp` for `chrome-devtools-mcp`).
+You can see this wired up in [python-starter-template](https://github.com/iloveitaly/python-starter-template), which runs a `chrome` service for `pytest` and a separate `chrome-dev` service with `loophole-cdp` for `chrome-devtools-mcp`.
 
 ## Installation
 
@@ -80,7 +80,7 @@ You can override the container command as usual, such as `docker run ... IMAGE n
 
 Pass a YAML map of upstream endpoints to domains to generate and trust certificates entirely inside the container. This mode uses [iloveitaly/localias v3.1.0](https://github.com/iloveitaly/localias/releases/tag/v3.1.0), whose embedded Caddy connects directly to each upstream. Localias manages the container's `/etc/hosts`; no host localias, host CA export, or host domain entries are needed.
 
-The fork-specific binary downloads and architecture checksum pins in `Dockerfile` are a temporary workaround. Once the Caddy upgrade, JSON CLI output, and direct upstream support are all merged into upstream localias's master/main branch and published in a release, switch to a pinned upstream release and revisit that download block. Docker's `TARGETARCH` selects the matching binary; architecture selection itself is standard Docker behavior.
+The fork-specific binary downloads and architecture checksum pins in `Dockerfile` are a temporary workaround until the Caddy upgrade, JSON CLI output, and direct upstream support are merged into upstream localias and published in a release (Docker's `TARGETARCH` selects the matching binary).
 
 ```yaml
 services:
@@ -95,7 +95,7 @@ services:
     shm_size: 1gb
 ```
 
-Join `chrome` and your application services to the same Compose network. Your Playwright browser can then navigate to `https://app.test` and `https://frontend.test`. HTTP requests redirect to HTTPS. Upstream connections use HTTP; endpoints have no scheme or path. Literal IPs and bracketed IPv6 endpoints such as `"[fd00::5]:8000"` are also supported. `127.0.0.1` refers to the browser container, which pairs with the built-in chisel reverse tunnel below to reach host loopback servers without binding them to `0.0.0.0`.
+Join `chrome` and your application services to the same Compose network. Your Playwright browser can then navigate to `https://app.test` and `https://frontend.test`. HTTP requests redirect to HTTPS. Upstream connections use HTTP; endpoints have no scheme or path. Literal IPs and bracketed IPv6 endpoints such as `"[fd00::5]:8000"` are also supported. `127.0.0.1` is the browser container itself, which pairs with the built-in chisel reverse tunnel below to reach host loopback servers without binding them to `0.0.0.0`.
 
 #### Reverse-tunneling host `127.0.0.1` services with chisel
 
@@ -148,7 +148,7 @@ Localias state defaults to `$HOME/.local/state/localias`. To retain the generate
 
 ### Persistent headless Chromium CDP (`loophole-cdp`)
 
-To expose a persistent headless Chromium instance over Chrome DevTools Protocol (for tools like `chrome-devtools-mcp` or `playwright.chromium.connect_over_cdp`) without altering the default `playwright run-server` container, override the service command with `loophole-cdp`:
+Override the service command with `loophole-cdp` to run a persistent headless Chromium instance over Chrome DevTools Protocol (for `chrome-devtools-mcp` or `playwright.chromium.connect_over_cdp`) while leaving the default `playwright run-server` container unchanged:
 
 ```yaml
 services:
@@ -192,13 +192,13 @@ During host relay startup, the HAProxy daemon waits until its listeners are boun
 
 ## Features
 
-* **Transparent loopback relay**: Forwards container `127.0.0.1` and `::1` traffic on ports 80 and 443 to the host gateway via HAProxy.
-* **TLS passthrough**: Relays layer-4 TCP without terminating TLS, preserving SNI and HTTP `Host` headers intact.
-* **Automatic root CA trust**: Imports mounted root CA certificates into `$HOME/.pki/nssdb` at startup so Chromium trusts host development certs without security warnings.
-* **QUIC disabled by policy**: Preconfigures Chromium managed policies (`QuicAllowed: false`) so browser requests do not bypass the TCP relay.
-* **Non-root user support**: HAProxy binary includes `cap_net_bind_service`, allowing the container to run as `root` or as `--user pwuser`.
-* **Zero runtime downloads**: Preinstalls matching Playwright npm drivers and test runners at build time for fast, offline startups.
-* **Multi-arch images**: Weekly automated builds for `linux/amd64` and `linux/arm64`.
+- Forwards container `127.0.0.1` and `::1` traffic on ports 80 and 443 to the host gateway through HAProxy (or runs `localias` + `chisel` inside the container).
+- Relays layer-4 TCP without terminating TLS so SNI and HTTP `Host` headers reach the host intact.
+- Imports mounted or generated root CA certificates into `$HOME/.pki/nssdb` at startup so Chromium trusts local development certs.
+- Sets `QuicAllowed: false` in Chromium's managed policies so browser requests stay on TCP.
+- Gives HAProxy `cap_net_bind_service` so host-relay mode runs as `root` or `--user pwuser`.
+- Preinstalls the matching Playwright npm driver and test runner at build time so container startup downloads nothing from npm.
+- Publishes weekly automated `linux/amd64` and `linux/arm64` builds to GitHub Container Registry.
 
 ## Tests and tooling
 
